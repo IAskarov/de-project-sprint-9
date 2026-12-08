@@ -1,59 +1,119 @@
-version: "3.9"
+name: sprint9
+
+x-worker: &worker
+  depends_on:
+    kafka-topics:
+      condition: service_completed_successfully
+    postgres:
+      condition: service_healthy
+    valkey:
+      condition: service_healthy
+
+x-worker-env: &worker-env
+  KAFKA_HOST: kafka
+  KAFKA_PORT: 29092
+  KAFKA_SECURITY_PROTOCOL: PLAINTEXT
+  PG_WAREHOUSE_HOST: postgres
+  PG_WAREHOUSE_PORT: 5432
+  PG_WAREHOUSE_DBNAME: warehouse
+  PG_WAREHOUSE_USER: warehouse
+  PG_WAREHOUSE_PASSWORD: local-development
+  PGSSLMODE: disable
 
 services:
-  dds_service:
-    build:
-      context: ./service_dds
-      network: host
-    image: dds_service:local
-    container_name: dds_service_container
+  kafka:
+    image: apache/kafka:4.4.0
     environment:
-      FLASK_APP: ${DDS_APP:-dds_service}
-      DEBUG: ${DDS_DEBUG:-True}
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: BROKER://:29092,CONTROLLER://:29093
+      KAFKA_ADVERTISED_LISTENERS: BROKER://kafka:29092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: BROKER:PLAINTEXT,CONTROLLER:PLAINTEXT
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_INTER_BROKER_LISTENER_NAME: BROKER
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:29093
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+      KAFKA_HEAP_OPTS: -Xms256m -Xmx512m
+    healthcheck:
+      test: ["CMD", "/opt/kafka/bin/kafka-topics.sh", "--bootstrap-server", "kafka:29092", "--list"]
+      interval: 5s
+      timeout: 10s
+      retries: 20
 
-      KAFKA_HOST: ${KAFKA_HOST}
-      KAFKA_PORT: ${KAFKA_PORT}
-      KAFKA_CONSUMER_USERNAME: ${KAFKA_CONSUMER_USERNAME}
-      KAFKA_CONSUMER_PASSWORD: ${KAFKA_CONSUMER_PASSWORD}
-      KAFKA_CONSUMER_GROUP: ${KAFKA_CONSUMER_GROUP}
-      KAFKA_SOURCE_TOPIC: ${KAFKA_STG_SERVICE_ORDERS_TOPIC}
-      KAFKA_DESTINATION_TOPIC: ${KAFKA_DDS_SERVICE_ORDERS_TOPIC}
+  kafka-topics:
+    image: apache/kafka:4.4.0
+    depends_on:
+      kafka:
+        condition: service_healthy
+    entrypoint: ["/bin/bash", "-ec"]
+    command:
+      - |
+        for topic in order-service_orders stg-service-orders dds-service-orders; do
+          /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:29092 \
+            --create --if-not-exists --topic "$$topic" --partitions 1 --replication-factor 1
+        done
 
-      PG_WAREHOUSE_HOST: ${PG_WAREHOUSE_HOST}
-      PG_WAREHOUSE_PORT: ${PG_WAREHOUSE_PORT}
-      PG_WAREHOUSE_DBNAME: ${PG_WAREHOUSE_DBNAME}
-      PG_WAREHOUSE_USER: ${PG_WAREHOUSE_USER}
-      PG_WAREHOUSE_PASSWORD: ${PG_WAREHOUSE_PASSWORD}
-
-    network_mode: "bridge"
-    ports:
-      - "5012:5000"
-    restart: unless-stopped
-
-  cdm_service:
-    build:
-      context: ./service_cdm
-      network: host
-    image: cdm_service:local
-    container_name: cdm_service_container
+  postgres:
+    image: postgres:16
     environment:
-      FLASK_APP: ${CDM_SERVICE_APP:-cdm_service}
-      DEBUG: ${CDM_SERVICE_DEBUG:-True}
+      POSTGRES_DB: warehouse
+      POSTGRES_USER: warehouse
+      POSTGRES_PASSWORD: local-development
+    volumes:
+      - ./schema.sql:/docker-entrypoint-initdb.d/10-schema.sql:ro
+      - warehouse:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "warehouse", "-d", "warehouse"]
+      interval: 2s
+      timeout: 5s
+      retries: 20
 
-      KAFKA_HOST: ${KAFKA_HOST}
-      KAFKA_PORT: ${KAFKA_PORT}
-      KAFKA_CONSUMER_USERNAME: ${KAFKA_CONSUMER_USERNAME}
-      KAFKA_CONSUMER_PASSWORD: ${KAFKA_CONSUMER_PASSWORD}
-      KAFKA_CONSUMER_GROUP: ${KAFKA_CONSUMER_GROUP}
-      KAFKA_SOURCE_TOPIC: ${KAFKA_DDS_SERVICE_ORDERS_TOPIC}
+  valkey:
+    image: valkey/valkey:8.1
+    healthcheck:
+      test: ["CMD", "valkey-cli", "ping"]
+      interval: 2s
+      timeout: 5s
+      retries: 20
 
-      PG_WAREHOUSE_HOST: ${PG_WAREHOUSE_HOST}
-      PG_WAREHOUSE_PORT: ${PG_WAREHOUSE_PORT}
-      PG_WAREHOUSE_DBNAME: ${PG_WAREHOUSE_DBNAME}
-      PG_WAREHOUSE_USER: ${PG_WAREHOUSE_USER}
-      PG_WAREHOUSE_PASSWORD: ${PG_WAREHOUSE_PASSWORD}
+  stg:
+    <<: *worker
+    build:
+      context: .
+      dockerfile: service_stg/dockerfile
+    environment:
+      <<: *worker-env
+      KAFKA_CONSUMER_GROUP: sprint9-stg
+      KAFKA_SOURCE_TOPIC: order-service_orders
+      KAFKA_DESTINATION_TOPIC: stg-service-orders
+      VALKEY_HOST: valkey
+      VALKEY_PORT: 6379
+      VALKEY_TLS: "false"
 
-    network_mode: "bridge"
-    ports:
-      - "5013:5000"
-    restart: unless-stopped
+  dds:
+    <<: *worker
+    build:
+      context: .
+      dockerfile: service_dds/dockerfile
+    environment:
+      <<: *worker-env
+      KAFKA_CONSUMER_GROUP: sprint9-dds
+      KAFKA_SOURCE_TOPIC: stg-service-orders
+      KAFKA_DESTINATION_TOPIC: dds-service-orders
+
+  cdm:
+    <<: *worker
+    build:
+      context: .
+      dockerfile: service_cdm/dockerfile
+    environment:
+      <<: *worker-env
+      KAFKA_CONSUMER_GROUP: sprint9-cdm
+      KAFKA_SOURCE_TOPIC: dds-service-orders
+
+volumes:
+  warehouse:

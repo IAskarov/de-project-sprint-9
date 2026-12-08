@@ -1,0 +1,13 @@
+*
+!requirements.txt
+!pipeline/
+!pipeline/*.py
+!service_stg/
+!service_stg/src/
+!service_stg/src/app.py
+!service_dds/
+!service_dds/src/
+!service_dds/src/app.py
+!service_cdm/
+!service_cdm/src/
+!service_cdm/src/app.py
